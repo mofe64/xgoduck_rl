@@ -1,0 +1,197 @@
+"""Train XgoDuck Speed Duck locally on Apple Silicon using native C MuJoCo + PPO.
+
+Example:
+    uv run python scripts/native_race/train_mac.py \
+        --num-workers 8 --envs-per-worker 16 --max-iterations 4000
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+import torch
+from mjlab.rl import MjlabOnPolicyRunner
+from mjlab.utils.os import dump_yaml
+
+from mjlab_microduck.native_race import SubprocRaceVecEnv, export_policy_onnx
+
+
+class LiveExportRunner(MjlabOnPolicyRunner):
+    """Runner that atomically refreshes `latest.onnx` on every checkpoint save."""
+
+    def save(self, path: str, infos=None) -> None:
+        super().save(path, infos)
+        out_dir = Path(path).parent
+        tmp_path = out_dir / "latest.tmp.onnx"
+        latest_path = out_dir / "latest.onnx"
+        try:
+            export_policy_onnx(self, tmp_path, run_path=str(path))
+            os.replace(tmp_path, latest_path)
+            print(f"[train_mac] refreshed {latest_path.name} (iter {self.current_learning_iteration})", flush=True)
+        except Exception as exc:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            print(f"[train_mac] WARNING: live latest.onnx export failed: {exc}", flush=True)
+
+
+def build_train_cfg(
+    *,
+    max_iterations: int,
+    save_interval: int,
+    seed: int,
+    run_name: str,
+    num_steps_per_env: int = 24,
+) -> dict:
+    """Exact hyperparameter match to `XgoduckRaceRlCfg` (rsl-rl-lib 5.0.1)."""
+    return {
+        "class_name": "OnPolicyRunner",
+        "experiment_name": "xgoduck_race_native",
+        "run_name": run_name,
+        "logger": "tensorboard",
+        "upload_model": False,
+        "wandb_project": "mjlab_microduck",
+        "wandb_tags": (),
+        "seed": int(seed),
+        "num_steps_per_env": int(num_steps_per_env),
+        "max_iterations": int(max_iterations),
+        "save_interval": int(save_interval),
+        "clip_actions": None,
+        "resume": False,
+        "load_run": ".*",
+        "load_checkpoint": "model_.*.pt",
+        "obs_groups": {"actor": ("actor",), "critic": ("critic",)},
+        "actor": {
+            "class_name": "MLPModel",
+            "hidden_dims": (512, 256, 128),
+            "activation": "elu",
+            "obs_normalization": True,
+            "distribution_cfg": {
+                "class_name": "GaussianDistribution",
+                "init_std": 1.0,
+                "std_type": "scalar",
+            },
+        },
+        "critic": {
+            "class_name": "MLPModel",
+            "hidden_dims": (512, 256, 128),
+            "activation": "elu",
+            "obs_normalization": True,
+        },
+        "algorithm": {
+            "class_name": "PPO",
+            "value_loss_coef": 1.0,
+            "use_clipped_value_loss": True,
+            "clip_param": 0.2,
+            "entropy_coef": 0.03,
+            "num_learning_epochs": 5,
+            "num_mini_batches": 4,
+            "learning_rate": 1.0e-3,
+            "schedule": "adaptive",
+            "gamma": 0.99,
+            "lam": 0.95,
+            "desired_kl": 0.01,
+            "max_grad_norm": 1.0,
+            "optimizer": "adam",
+            "normalize_advantage_per_mini_batch": False,
+            "share_cnn_encoders": False,
+            "symmetry_cfg": None,
+        },
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Train Speed Duck locally with native C MuJoCo.")
+    ap.add_argument("--num-workers", type=int, default=8, help="Spawned worker processes.")
+    ap.add_argument("--envs-per-worker", type=int, default=16, help="MuJoCo envs per worker.")
+    ap.add_argument("--num-steps-per-env", type=int, default=24, help="Rollout horizon per env.")
+    ap.add_argument("--max-iterations", type=int, default=4000, help="PPO iterations to run.")
+    ap.add_argument("--save-interval", type=int, default=100, help="Checkpoint & latest.onnx interval.")
+    ap.add_argument(
+        "--curriculum-scale",
+        type=float,
+        default=1.0,
+        help="Divides curriculum step thresholds (e.g. 0.5 ramps 2x faster).",
+    )
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--run-name", type=str, default="xgoduck_race_mac")
+    ap.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt path.")
+    ap.add_argument("--torch-threads", type=int, default=4, help="Main-process PyTorch threads.")
+    return ap.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    torch.set_num_threads(args.torch_threads)
+    torch.manual_seed(args.seed)
+
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    log_dir = Path("logs") / "rsl_rl" / "xgoduck_race_native" / f"{stamp}_{args.run_name}"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir.parent / "LATEST_RUN.txt").write_text(str(log_dir.resolve()) + "\n", encoding="utf-8")
+
+    train_cfg = build_train_cfg(
+        max_iterations=args.max_iterations,
+        save_interval=args.save_interval,
+        seed=args.seed,
+        run_name=args.run_name,
+        num_steps_per_env=args.num_steps_per_env,
+    )
+    dump_yaml(log_dir / "params" / "agent.yaml", train_cfg)
+
+    num_envs = args.num_workers * args.envs_per_worker
+    steps_per_iter = num_envs * args.num_steps_per_env
+    print(
+        f"[train_mac] native MuJoCo Speed Duck | workers={args.num_workers} "
+        f"envs/worker={args.envs_per_worker} (total={num_envs}) | "
+        f"steps/iter={steps_per_iter} | iters={args.max_iterations} | "
+        f"curriculum_scale={args.curriculum_scale}"
+    )
+    print(f"[train_mac] log_dir={log_dir.resolve()}")
+
+    env = SubprocRaceVecEnv(
+        num_workers=args.num_workers,
+        envs_per_worker=args.envs_per_worker,
+        seed=args.seed,
+        curriculum_scale=args.curriculum_scale,
+    )
+    runner = LiveExportRunner(env, train_cfg, str(log_dir), device="cpu")
+    start_iter = 0
+    if args.resume:
+        print(f"[train_mac] resuming from {args.resume}")
+        runner.load(args.resume, map_location="cpu")
+        start_iter = int(runner.current_learning_iteration)
+
+    t0 = time.perf_counter()
+    interrupted = False
+    try:
+        runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n[train_mac] interrupted — saving checkpoint & exporting ONNX...")
+    finally:
+        elapsed = max(1e-6, time.perf_counter() - t0)
+        done_iters = max(0, int(runner.current_learning_iteration) - start_iter)
+        total_steps = done_iters * steps_per_iter
+        print(
+            f"[train_mac] finished iters={done_iters} steps={total_steps:,} "
+            f"in {elapsed:.1f}s ({total_steps / elapsed:,.0f} steps/s overall)"
+        )
+        final_ckpt = log_dir / f"model_{runner.current_learning_iteration}.pt"
+        runner.save(str(final_ckpt))
+        onnx_path = log_dir / "policy.onnx"
+        export_policy_onnx(runner, onnx_path, run_path=str(final_ckpt))
+        print(f"[train_mac] saved {final_ckpt}")
+        print(f"[train_mac] exported {onnx_path}")
+        env.close()
+
+    if interrupted:
+        raise SystemExit(130)
+
+
+if __name__ == "__main__":
+    main()
