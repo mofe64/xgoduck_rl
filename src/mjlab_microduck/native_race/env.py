@@ -544,6 +544,7 @@ class XgoDuckRaceNativeEnv:
             self._cmd_mode = "carve"
         else:
             self._cmd_mode = "straight"
+            self._heading_ref = _quat_to_yaw(self.data.qpos[3:7])
 
     def clear_manual_command(self) -> None:
         self._cmd_manual = False
@@ -573,6 +574,7 @@ class XgoDuckRaceNativeEnv:
                 self._cmd[1] = 0.0
                 self._cmd[2] = 0.0
         yaw = _quat_to_yaw(self.data.qpos[3:7])
+        self._heading_ref = yaw
         self._target_heading = yaw + self._cmd[2]
         self._cmd_timer = float(self.rng.uniform(4.0, 8.0))
 
@@ -1039,16 +1041,17 @@ class XgoDuckRaceNativeEnv:
             r_height = 1.0
         r_height *= 1.2
 
-        # 8. Gait style: carve-aware symmetry (swizzle) vs coordinated parallel S-carve (slalom).
+        # 8. Gait style: carve-aware symmetry (swizzle) vs speed-gated parallel S-carve (slalom).
         if self.gait == "slalom":
             r_sym = 0.0
-            if push_pos > 0.0 and n_feet >= 2.0:
+            speed_gate = min(1.0, rolling_speed / 0.35)
+            if push_pos > 0.0 and n_feet >= 2.0 and speed_gate > 0.0:
                 q_ly, q_lr = float(q_main[0]), float(q_main[1])
                 q_ry, q_rr = float(q_main[9]), float(q_main[10])
                 parallel_prod = q_ly * q_ry + q_lr * q_rr
-                r_slalom = push_pos * (
+                r_slalom = push_pos * speed_gate * (
                     2.0 * math.tanh(max(0.0, parallel_prod) / 0.03)
-                    - 1.5 * math.tanh(max(0.0, -parallel_prod) / 0.03)
+                    - 0.5 * math.tanh(max(0.0, -parallel_prod) / 0.03)
                 )
             else:
                 r_slalom = 0.0
@@ -1076,10 +1079,15 @@ class XgoDuckRaceNativeEnv:
                 flat_cost += g_site_xy2
         r_feet_flat = -2.0 * flat_cost
 
-        # 12. heading_hold (curriculum weight)
+        # 12. heading_hold (always >= 1.0 on straight commands so straights don't drift)
         yaw = _quat_to_yaw(quat)
         herr_hold = _wrap_to_pi(yaw - self._heading_ref)
-        r_head_hold = cur["heading_hold_w"] * math.exp(-(herr_hold * herr_hold) / (0.4 * 0.4))
+        head_hold_w = (
+            max(cur["heading_hold_w"], 1.0)
+            if self._cmd_mode == "straight"
+            else cur["heading_hold_w"]
+        )
+        r_head_hold = head_hold_w * math.exp(-(herr_hold * herr_hold) / (0.4 * 0.4))
 
         # 13. heading_tracking (curriculum weight, std=0.45)
         r_head_track = cur["heading_track_w"] * math.exp(-(cmd_z * cmd_z) / (0.45 * 0.45))

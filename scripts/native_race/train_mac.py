@@ -140,6 +140,12 @@ def parse_args() -> argparse.Namespace:
         help="Initial iterations to freeze actor while critic fits returns (warm-start only).",
     )
     ap.add_argument(
+        "--fine-tune-lr",
+        type=float,
+        default=3.0e-4,
+        help="Learning rate reset right when unfreezing a warm-started actor.",
+    )
+    ap.add_argument(
         "--init-std",
         type=float,
         default=None,
@@ -222,7 +228,9 @@ def main() -> None:
             else 0
         )
         if warmup > 0:
-            print(f"[train_mac] critic warmup: freezing actor for {warmup} iters...")
+            print(f"[train_mac] critic warmup: freezing actor for {warmup} iters (fixed LR)...")
+            orig_schedule = runner.alg.schedule
+            runner.alg.schedule = "fixed"
             for p in runner.alg.actor.parameters():
                 p.requires_grad = False
             runner.alg.actor.obs_normalizer.eval()
@@ -230,9 +238,17 @@ def main() -> None:
             for p in runner.alg.actor.parameters():
                 p.requires_grad = True
             runner.alg.actor.obs_normalizer.train()
+            runner.alg.learning_rate = float(args.fine_tune_lr)
+            for pg in runner.alg.optimizer.param_groups:
+                pg["lr"] = float(args.fine_tune_lr)
+            runner.alg.schedule = orig_schedule
+            runner.alg.desired_kl = 0.008
             remaining = args.max_iterations - warmup
             if remaining > 0:
-                print(f"[train_mac] unfreezing actor for remaining {remaining} iters...")
+                print(
+                    f"[train_mac] unfreezing actor at lr={args.fine_tune_lr:.1e}, "
+                    f"desired_kl=0.008 for remaining {remaining} iters..."
+                )
                 runner.learn(num_learning_iterations=remaining, init_at_random_ep_len=False)
         else:
             runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)

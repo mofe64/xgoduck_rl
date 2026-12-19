@@ -194,7 +194,7 @@ class SubprocRaceVecEnv(VecEnv):
 
     def get_observations(self) -> TensorDict:
         return TensorDict(
-            {"actor": self._actor_obs, "critic": self._critic_obs},
+            {"actor": self._actor_obs.clone(), "critic": self._critic_obs.clone()},
             batch_size=[self.num_envs],
         )
 
