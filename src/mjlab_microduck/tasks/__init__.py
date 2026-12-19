@@ -777,6 +777,20 @@ register_mjlab_task(
 )
 
 
+from .xgoduck_race_env_cfg import (
+    XgoduckRaceRlCfg,
+    make_xgoduck_race_env_cfg,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Race-Flat-XgoDuck",
+    env_cfg=make_xgoduck_race_env_cfg(),
+    play_env_cfg=make_xgoduck_race_env_cfg(play=True),
+    rl_cfg=XgoduckRaceRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+
 # Dedicated recovery on the latest four-passive-wheel XgoDuck model.
 from .xgoduck_roller_standup_env_cfg import make_xgoduck_roller_standup_env_cfg
 
