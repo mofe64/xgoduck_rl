@@ -108,7 +108,7 @@ def _run_sprint(env: XgoDuckRaceNativeEnv, pol: OnnxPolicyRunner) -> dict:
     twist = np.array([1.0, 0.0, 0.0], dtype=np.float32)
     env.set_command(twist)
 
-    speeds, peak_taus, rms_taus = [], [], []
+    speeds, peak_taus, rms_taus, parallels, par_errs = [], [], [], [], []
     peak_speed = -1e9
     fell = False
     for step in range(300):  # 6 s @ 50 Hz
@@ -116,6 +116,12 @@ def _run_sprint(env: XgoDuckRaceNativeEnv, pol: OnnxPolicyRunner) -> dict:
         _, _, _, term, _, info = env.step(act)
         if step >= 150:  # last 3 s
             speeds.append(info["forward_speed"])
+            qpos = env.data.qpos
+            idx = env.servo_qpos_idx
+            q_ly, q_lr = float(qpos[idx[0]]), float(qpos[idx[1]])
+            q_ry, q_rr = float(qpos[idx[9]]), float(qpos[idx[10]])
+            parallels.append(q_ly * q_ry + q_lr * q_rr)
+            par_errs.append(0.5 * (abs(q_ly - q_ry) + abs(q_lr - q_rr)))
         peak_speed = max(peak_speed, info["forward_speed"])
         peak_taus.append(info["peak_hip_torque"])
         rms_taus.append(info["rms_hip_torque"])
@@ -127,6 +133,8 @@ def _run_sprint(env: XgoDuckRaceNativeEnv, pol: OnnxPolicyRunner) -> dict:
         "sprint_peak": float(peak_speed),
         "sprint_rms_tau": float(np.mean(rms_taus)) if rms_taus else 0.0,
         "sprint_peak_tau": float(np.max(peak_taus)) if peak_taus else 0.0,
+        "sprint_parallel": float(np.mean(parallels)) if parallels else 0.0,
+        "sprint_par_err": float(np.mean(par_errs)) if par_errs else 0.0,
         "sprint_fall": fell,
     }
 
@@ -437,8 +445,8 @@ def main() -> None:
         return
 
     header = (
-        f"{'Policy':<28} | {'Sprint(m/s)':>11} | {'Peak':>6} | {'HipTau RMS/Pk':>13} | "
-        f"{'Carve L/R deg':>13} | {'Brake 0->1s (m)':>17} | {'Falls':>5}"
+        f"{'Policy':<28} | {'Sprint(m/s)':>11} | {'Peak':>6} | {'Gait(qL*qR)':>11} | "
+        f"{'HipTau RMS/Pk':>13} | {'Carve L/R deg':>13} | {'Brake 0->1s (m)':>17} | {'Falls':>5}"
     )
     print(header)
     print("-" * len(header))
@@ -455,10 +463,21 @@ def main() -> None:
         cr = _run_carve(env, pol, -0.6)
         bk = _run_brake(env, pol)
         falls = sum([sp["sprint_fall"], cl["fall"], cr["fall"], bk["brake_fall"]])
+        par = sp["sprint_parallel"]
+        if sp["sprint_mean"] < 0.08:
+            gait_tag = "stll"
+        elif sp["sprint_par_err"] < 0.14 and par > -0.005:
+            gait_tag = "slal"
+        elif par < -0.005:
+            gait_tag = "swiz"
+        else:
+            gait_tag = "mix "
+        gait_str = f"{gait_tag} {par:+.3f}"
         label = p.parent.name + "/" + p.name if p.name == "policy.onnx" else p.name
         label = label[-28:]
         print(
             f"{label:<28} | {sp['sprint_mean']:>11.3f} | {sp['sprint_peak']:>6.3f} | "
+            f"{gait_str:>11} | "
             f"{sp['sprint_rms_tau']:>5.2f}/{sp['sprint_peak_tau']:>5.2f}   | "
             f"{cl['yaw_deg']:>5.0f}/{cr['yaw_deg']:>5.0f} deg | "
             f"{bk['brake_entry']:>4.2f}->{bk['brake_1s']:>4.2f} ({bk['brake_dist']:>4.2f}) | "

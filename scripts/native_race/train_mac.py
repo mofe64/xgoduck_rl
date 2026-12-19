@@ -123,9 +123,9 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument(
         "--gait",
-        choices=("slalom", "swizzle"),
-        default="slalom",
-        help="Skating gait reward style (default: slalom S-pump).",
+        choices=("free", "slalom", "swizzle"),
+        default="free",
+        help="Skating gait reward style (default: free Speed Duck).",
     )
     ap.add_argument(
         "--warm-start-onnx",

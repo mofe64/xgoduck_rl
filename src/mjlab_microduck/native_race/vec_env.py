@@ -69,6 +69,8 @@ def _worker_loop(
                 r_body_sum = 0.0
                 r_brake_sum = 0.0
                 r_slalom_sum = 0.0
+                slalom_par_sum = 0.0
+                slalom_par_err_sum = 0.0
                 falls = 0
                 vel_scale = 0.0
                 for i, env in enumerate(envs):
@@ -89,6 +91,8 @@ def _worker_loop(
                     r_body_sum += info.get("r_body", 0.0)
                     r_brake_sum += info.get("r_brake", 0.0)
                     r_slalom_sum += info.get("r_slalom", 0.0)
+                    slalom_par_sum += info.get("slalom_parallel", 0.0)
+                    slalom_par_err_sum += info.get("slalom_par_err", 0.0)
                     vel_scale = info["vel_scale"]
                     if info.get("fall", False):
                         falls += 1
@@ -106,6 +110,8 @@ def _worker_loop(
                     "r_body_sum": r_body_sum,
                     "r_brake_sum": r_brake_sum,
                     "r_slalom_sum": r_slalom_sum,
+                    "slalom_par_sum": slalom_par_sum,
+                    "slalom_par_err_sum": slalom_par_err_sum,
                     "falls": falls,
                     "vel_scale": vel_scale,
                 }
@@ -235,6 +241,8 @@ class SubprocRaceVecEnv(VecEnv):
         r_body_sum = 0.0
         r_brake_sum = 0.0
         r_slalom_sum = 0.0
+        slalom_par_sum = 0.0
+        slalom_par_err_sum = 0.0
         falls = 0
         vel_scale = 0.0
 
@@ -257,6 +265,8 @@ class SubprocRaceVecEnv(VecEnv):
             r_body_sum += m["r_body_sum"]
             r_brake_sum += m["r_brake_sum"]
             r_slalom_sum += m["r_slalom_sum"]
+            slalom_par_sum += m["slalom_par_sum"]
+            slalom_par_err_sum += m["slalom_par_err_sum"]
             falls += m["falls"]
             vel_scale = m["vel_scale"]
 
@@ -274,6 +284,8 @@ class SubprocRaceVecEnv(VecEnv):
                 "Race/r_body": r_body_sum / n,
                 "Race/r_brake": r_brake_sum / n,
                 "Race/r_slalom": r_slalom_sum / n,
+                "Race/slalom_parallel": slalom_par_sum / n,
+                "Race/slalom_par_err": slalom_par_err_sum / n,
             },
         }
         return self.get_observations(), rew_t, done_t, extras
