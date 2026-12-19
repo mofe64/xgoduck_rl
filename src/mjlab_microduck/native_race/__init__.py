@@ -8,7 +8,7 @@ from .env import (
     WHEEL_RADIUS,
     XgoDuckRaceNativeEnv,
 )
-from .export import export_policy_onnx
+from .export import export_policy_onnx, load_actor_from_onnx
 from .vec_env import SubprocRaceVecEnv
 
 __all__ = [
@@ -20,4 +20,5 @@ __all__ = [
     "SubprocRaceVecEnv",
     "XgoDuckRaceNativeEnv",
     "export_policy_onnx",
+    "load_actor_from_onnx",
 ]

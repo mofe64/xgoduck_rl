@@ -294,8 +294,14 @@ class XgoDuckRaceNativeEnv:
         seed: int = 0,
         curriculum_scale: float = 1.0,
         max_episode_steps: int = 1000,
+        gait: str = "slalom",
+        warm_start: bool = False,
     ) -> None:
+        if gait not in ("slalom", "swizzle"):
+            raise ValueError(f"Unsupported gait {gait!r}; expected 'slalom' or 'swizzle'.")
         self.play = bool(play)
+        self.gait = gait
+        self.warm_start = bool(warm_start)
         self.curriculum_scale = max(1e-3, float(curriculum_scale))
         self.max_episode_steps = int(max_episode_steps)
         self.rng = np.random.default_rng(seed)
@@ -431,9 +437,10 @@ class XgoDuckRaceNativeEnv:
     # ── Curriculum schedule ───────────────────────────────────────────────────
 
     def _curriculum_state(self, step: int) -> dict[str, float]:
+        vel_scale_end = 1.2 if self.gait == "slalom" else RACE_VEL_SCALE_END
         if self.play:
             return {
-                "vel_scale": RACE_VEL_SCALE_END,
+                "vel_scale": vel_scale_end,
                 "heading_hold_w": 0.0,
                 "heading_track_w": 3.0,
                 "standing_frac": 0.05,
@@ -444,16 +451,40 @@ class XgoDuckRaceNativeEnv:
             }
         s = float(step) / self.curriculum_scale
 
-        # vel_scale: 0.35 -> 1.0 over 500*24 -> 3500*24
+        if self.warm_start:
+            # Warm-started policy already balances and carves at iter 0.
+            vp = min(1.0, max(0.0, s / (1500 * 24)))
+            vel_scale = 0.70 + (vel_scale_end - 0.70) * vp
+            sp = min(1.0, max(0.0, s / (1000 * 24)))
+            standing_frac = 0.10 + (0.06 - 0.10) * sp
+            pp = min(1.0, max(0.0, s / (1000 * 24)))
+            push_scale = 0.5 + 0.5 * pp
+            com_range = 0.010 if s > 500 * 24 else 0.005
+            if s > 800 * 24:
+                action_rate_w, neck_action_rate_w = -1.00, -1.50
+            else:
+                action_rate_w, neck_action_rate_w = -0.60, -1.00
+            return {
+                "vel_scale": vel_scale,
+                "heading_hold_w": 0.0,
+                "heading_track_w": 3.0,
+                "standing_frac": standing_frac,
+                "push_scale": push_scale,
+                "com_range": com_range,
+                "action_rate_w": action_rate_w,
+                "neck_action_rate_w": neck_action_rate_w,
+            }
+
+        # vel_scale: 0.35 -> vel_scale_end over 500*24 -> 3500*24
         if s <= RACE_VEL_SCALE_START_STEP:
             vel_scale = RACE_VEL_SCALE_START
         elif s >= RACE_VEL_SCALE_END_STEP:
-            vel_scale = RACE_VEL_SCALE_END
+            vel_scale = vel_scale_end
         else:
             p = (s - RACE_VEL_SCALE_START_STEP) / (
                 RACE_VEL_SCALE_END_STEP - RACE_VEL_SCALE_START_STEP
             )
-            vel_scale = RACE_VEL_SCALE_START + (RACE_VEL_SCALE_END - RACE_VEL_SCALE_START) * p
+            vel_scale = RACE_VEL_SCALE_START + (vel_scale_end - RACE_VEL_SCALE_START) * p
 
         # heading_hold / heading_tracking stages
         if s > 2000 * 24:
@@ -1008,16 +1039,32 @@ class XgoDuckRaceNativeEnv:
             r_height = 1.0
         r_height *= 1.2
 
-        # 8. carve_aware_leg_symmetry (weight 2.0, heading_std=0.25)
-        sym = -float(np.mean(np.abs(q_main[_LEFT_LEG_IDX] + q_main[_RIGHT_LEG_IDX])))
-        straight_gate = math.exp(-(cmd_z * cmd_z) / (0.25 * 0.25))
-        r_sym = 2.0 * sym * straight_gate
+        # 8. Gait style: carve-aware symmetry (swizzle) vs coordinated parallel S-carve (slalom).
+        if self.gait == "slalom":
+            r_sym = 0.0
+            if push_pos > 0.0 and n_feet >= 2.0:
+                q_ly, q_lr = float(q_main[0]), float(q_main[1])
+                q_ry, q_rr = float(q_main[9]), float(q_main[10])
+                parallel_prod = q_ly * q_ry + q_lr * q_rr
+                r_slalom = push_pos * (
+                    2.0 * math.tanh(max(0.0, parallel_prod) / 0.03)
+                    - 1.5 * math.tanh(max(0.0, -parallel_prod) / 0.03)
+                )
+            else:
+                r_slalom = 0.0
+            four_w = 0.15
+        else:
+            sym = -float(np.mean(np.abs(q_main[_LEFT_LEG_IDX] + q_main[_RIGHT_LEG_IDX])))
+            straight_gate = math.exp(-(cmd_z * cmd_z) / (0.25 * 0.25))
+            r_sym = 2.0 * sym * straight_gate
+            r_slalom = 0.0
+            four_w = 0.3
 
         # 9. grounded (weight 1.0, both blades down scaled by |cmd_x|)
         r_grounded = 1.0 * (1.0 if n_feet >= 2.0 else 0.0) * abs(cmd_x)
 
-        # 10. four_wheels_grounded (weight 0.3)
-        r_four_wheels = 0.3 * (1.0 if float(np.sum(self._wheel_contact)) >= 4.0 else 0.0)
+        # 10. four_wheels_grounded (softened for slalom edging)
+        r_four_wheels = four_w * (1.0 if float(np.sum(self._wheel_contact)) >= 4.0 else 0.0)
 
         # 11. feet_flat (weight -2.0, stance-gated)
         flat_cost = 0.0
@@ -1086,6 +1133,7 @@ class XgoDuckRaceNativeEnv:
             + r_pose
             + r_height
             + r_sym
+            + r_slalom
             + r_grounded
             + r_four_wheels
             + r_feet_flat
@@ -1120,6 +1168,7 @@ class XgoDuckRaceNativeEnv:
             "r_body": r_body * self.step_dt,
             "r_brake": r_brake * self.step_dt,
             "r_lean": r_lean * self.step_dt,
+            "r_slalom": r_slalom * self.step_dt,
             "r_head_track": r_head_track * self.step_dt,
         }
         return reward, metrics

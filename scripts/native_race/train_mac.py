@@ -17,7 +17,11 @@ import torch
 from mjlab.rl import MjlabOnPolicyRunner
 from mjlab.utils.os import dump_yaml
 
-from mjlab_microduck.native_race import SubprocRaceVecEnv, export_policy_onnx
+from mjlab_microduck.native_race import (
+    SubprocRaceVecEnv,
+    export_policy_onnx,
+    load_actor_from_onnx,
+)
 
 
 class LiveExportRunner(MjlabOnPolicyRunner):
@@ -45,6 +49,7 @@ def build_train_cfg(
     seed: int,
     run_name: str,
     num_steps_per_env: int = 24,
+    init_std: float = 0.35,
 ) -> dict:
     """Exact hyperparameter match to `XgoduckRaceRlCfg` (rsl-rl-lib 5.0.1)."""
     return {
@@ -71,7 +76,7 @@ def build_train_cfg(
             "obs_normalization": True,
             "distribution_cfg": {
                 "class_name": "GaussianDistribution",
-                "init_std": 0.35,
+                "init_std": float(init_std),
                 "std_type": "scalar",
             },
         },
@@ -116,6 +121,30 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Divides curriculum step thresholds (e.g. 0.5 ramps 2x faster).",
     )
+    ap.add_argument(
+        "--gait",
+        choices=("slalom", "swizzle"),
+        default="slalom",
+        help="Skating gait reward style (default: slalom S-pump).",
+    )
+    ap.add_argument(
+        "--warm-start-onnx",
+        type=str,
+        default=None,
+        help="Optional ONNX policy to warm-start actor weights + normalizer from.",
+    )
+    ap.add_argument(
+        "--critic-warmup-iters",
+        type=int,
+        default=40,
+        help="Initial iterations to freeze actor while critic fits returns (warm-start only).",
+    )
+    ap.add_argument(
+        "--init-std",
+        type=float,
+        default=None,
+        help="Override initial Gaussian action std (default: 0.25 warm-start, 0.35 fresh).",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--run-name", type=str, default="xgoduck_race_mac")
     ap.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt path.")
@@ -125,6 +154,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.resume and args.warm_start_onnx:
+        raise SystemExit("error: cannot pass both --resume and --warm-start-onnx.")
+    init_std = (
+        float(args.init_std)
+        if args.init_std is not None
+        else (0.25 if args.warm_start_onnx else 0.35)
+    )
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     torch.set_num_threads(args.torch_threads)
     torch.manual_seed(args.seed)
@@ -140,14 +176,16 @@ def main() -> None:
         seed=args.seed,
         run_name=args.run_name,
         num_steps_per_env=args.num_steps_per_env,
+        init_std=init_std,
     )
     dump_yaml(log_dir / "params" / "agent.yaml", train_cfg)
 
     num_envs = args.num_workers * args.envs_per_worker
     steps_per_iter = num_envs * args.num_steps_per_env
     print(
-        f"[train_mac] native MuJoCo Speed Duck | workers={args.num_workers} "
-        f"envs/worker={args.envs_per_worker} (total={num_envs}) | "
+        f"[train_mac] native MuJoCo Speed Duck | gait={args.gait} | "
+        f"warm_start={bool(args.warm_start_onnx)} (init_std={init_std}) | "
+        f"workers={args.num_workers} envs/worker={args.envs_per_worker} (total={num_envs}) | "
         f"steps/iter={steps_per_iter} | iters={args.max_iterations} | "
         f"curriculum_scale={args.curriculum_scale}"
     )
@@ -158,6 +196,8 @@ def main() -> None:
         envs_per_worker=args.envs_per_worker,
         seed=args.seed,
         curriculum_scale=args.curriculum_scale,
+        gait=args.gait,
+        warm_start=bool(args.warm_start_onnx),
     )
     runner = LiveExportRunner(env, train_cfg, str(log_dir), device="cpu")
     start_iter = 0
@@ -165,11 +205,37 @@ def main() -> None:
         print(f"[train_mac] resuming from {args.resume}")
         runner.load(args.resume, map_location="cpu")
         start_iter = int(runner.current_learning_iteration)
+    elif args.warm_start_onnx:
+        info = load_actor_from_onnx(runner, args.warm_start_onnx)
+        print(
+            f"[train_mac] warm-started actor from {info['onnx_path']} "
+            f"(max_delta_home={info['max_delta_home_deg']:.2f} deg, "
+            f"parity_max_err={info['parity_max_err']:.2e})"
+        )
 
     t0 = time.perf_counter()
     interrupted = False
     try:
-        runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
+        warmup = (
+            min(max(0, args.critic_warmup_iters), args.max_iterations)
+            if args.warm_start_onnx
+            else 0
+        )
+        if warmup > 0:
+            print(f"[train_mac] critic warmup: freezing actor for {warmup} iters...")
+            for p in runner.alg.actor.parameters():
+                p.requires_grad = False
+            runner.alg.actor.obs_normalizer.eval()
+            runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=True)
+            for p in runner.alg.actor.parameters():
+                p.requires_grad = True
+            runner.alg.actor.obs_normalizer.train()
+            remaining = args.max_iterations - warmup
+            if remaining > 0:
+                print(f"[train_mac] unfreezing actor for remaining {remaining} iters...")
+                runner.learn(num_learning_iterations=remaining, init_at_random_ep_len=False)
+        else:
+            runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
     except KeyboardInterrupt:
         interrupted = True
         print("\n[train_mac] interrupted — saving checkpoint & exporting ONNX...")

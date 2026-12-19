@@ -22,6 +22,8 @@ def _worker_loop(
     play: bool,
     curriculum_scale: float,
     max_episode_steps: int,
+    gait: str,
+    warm_start: bool,
 ) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -33,6 +35,8 @@ def _worker_loop(
             seed=base_seed + i,
             curriculum_scale=curriculum_scale,
             max_episode_steps=max_episode_steps,
+            gait=gait,
+            warm_start=warm_start,
         )
         for i in range(envs_per_worker)
     ]
@@ -64,6 +68,7 @@ def _worker_loop(
                 r_wheel_sum = 0.0
                 r_body_sum = 0.0
                 r_brake_sum = 0.0
+                r_slalom_sum = 0.0
                 falls = 0
                 vel_scale = 0.0
                 for i, env in enumerate(envs):
@@ -83,6 +88,7 @@ def _worker_loop(
                     r_wheel_sum += info.get("r_wheel", 0.0)
                     r_body_sum += info.get("r_body", 0.0)
                     r_brake_sum += info.get("r_brake", 0.0)
+                    r_slalom_sum += info.get("r_slalom", 0.0)
                     vel_scale = info["vel_scale"]
                     if info.get("fall", False):
                         falls += 1
@@ -99,6 +105,7 @@ def _worker_loop(
                     "r_wheel_sum": r_wheel_sum,
                     "r_body_sum": r_body_sum,
                     "r_brake_sum": r_brake_sum,
+                    "r_slalom_sum": r_slalom_sum,
                     "falls": falls,
                     "vel_scale": vel_scale,
                 }
@@ -123,6 +130,8 @@ class SubprocRaceVecEnv(VecEnv):
         play: bool = False,
         curriculum_scale: float = 1.0,
         max_episode_steps: int = 1000,
+        gait: str = "slalom",
+        warm_start: bool = False,
     ) -> None:
         self.num_workers = int(num_workers)
         self.envs_per_worker = int(envs_per_worker)
@@ -136,6 +145,8 @@ class SubprocRaceVecEnv(VecEnv):
             "envs_per_worker": self.envs_per_worker,
             "curriculum_scale": float(curriculum_scale),
             "play": bool(play),
+            "gait": gait,
+            "warm_start": bool(warm_start),
         }
         self._unwrapped = SimpleNamespace(common_step_counter=0)
         self._episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -157,6 +168,8 @@ class SubprocRaceVecEnv(VecEnv):
                     play,
                     curriculum_scale,
                     max_episode_steps,
+                    gait,
+                    warm_start,
                 ),
                 daemon=True,
             )
@@ -221,6 +234,7 @@ class SubprocRaceVecEnv(VecEnv):
         r_wheel_sum = 0.0
         r_body_sum = 0.0
         r_brake_sum = 0.0
+        r_slalom_sum = 0.0
         falls = 0
         vel_scale = 0.0
 
@@ -242,6 +256,7 @@ class SubprocRaceVecEnv(VecEnv):
             r_wheel_sum += m["r_wheel_sum"]
             r_body_sum += m["r_body_sum"]
             r_brake_sum += m["r_brake_sum"]
+            r_slalom_sum += m["r_slalom_sum"]
             falls += m["falls"]
             vel_scale = m["vel_scale"]
 
@@ -258,6 +273,7 @@ class SubprocRaceVecEnv(VecEnv):
                 "Race/r_wheel": r_wheel_sum / n,
                 "Race/r_body": r_body_sum / n,
                 "Race/r_brake": r_brake_sum / n,
+                "Race/r_slalom": r_slalom_sum / n,
             },
         }
         return self.get_observations(), rew_t, done_t, extras
