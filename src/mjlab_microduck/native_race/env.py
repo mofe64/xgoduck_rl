@@ -439,6 +439,8 @@ class XgoDuckRaceNativeEnv:
                 "standing_frac": 0.05,
                 "push_scale": 0.0,
                 "com_range": 0.0,
+                "action_rate_w": -1.0,
+                "neck_action_rate_w": -1.5,
             }
         s = float(step) / self.curriculum_scale
 
@@ -476,6 +478,14 @@ class XgoDuckRaceNativeEnv:
         else:
             com_range = 0.003
 
+        # action_rate_l2 / neck_action_rate_l2 gentle ramp so early exploration is net-positive.
+        if s > 1200 * 24:
+            action_rate_w, neck_action_rate_w = -1.00, -1.50
+        elif s > 500 * 24:
+            action_rate_w, neck_action_rate_w = -0.60, -1.00
+        else:
+            action_rate_w, neck_action_rate_w = -0.25, -0.40
+
         return {
             "vel_scale": vel_scale,
             "heading_hold_w": heading_hold_w,
@@ -483,6 +493,8 @@ class XgoDuckRaceNativeEnv:
             "standing_frac": standing_frac,
             "push_scale": push_scale,
             "com_range": com_range,
+            "action_rate_w": action_rate_w,
+            "neck_action_rate_w": neck_action_rate_w,
         }
 
     # ── Commands ──────────────────────────────────────────────────────────────
@@ -901,13 +913,14 @@ class XgoDuckRaceNativeEnv:
             }
             return self._obs_actor.copy(), self._obs_critic.copy(), reward, terminated, truncated, info
 
-        reward, metrics = self._compute_reward(cur, q_cmd)
-
         # Terminations matching mjlab race env.
         quat = self.data.qpos[3:7]
         grav_b = _quat_rotate_inverse(quat, self._world_gravity)
         trunk_z = float(self.data.qpos[2])
         fell_over = bool(grav_b[2] > -0.342 or trunk_z < 0.06)
+
+        reward, metrics = self._compute_reward(cur, q_cmd, fell_over=fell_over)
+
         terminated = fell_over
         truncated = bool(not terminated and self.episode_steps >= self.max_episode_steps)
 
@@ -926,7 +939,7 @@ class XgoDuckRaceNativeEnv:
     # ── Rewards (all 22 terms matching xgoduck_race_env_cfg.py) ──────────────
 
     def _compute_reward(
-        self, cur: dict[str, float], q_cmd: np.ndarray
+        self, cur: dict[str, float], q_cmd: np.ndarray, *, fell_over: bool = False
     ) -> tuple[float, dict[str, float]]:
         d = self.data
         m = self.model
@@ -952,8 +965,15 @@ class XgoDuckRaceNativeEnv:
         push_pos = max(0.0, cmd_x)
         r_wheel = 12.0 * push_pos * math.tanh(max(0.0, wheel_omega) / omega_scale)
 
-        # 2. body_speed (weight 8.0, bidirectional=False)
-        r_body = 8.0 * push_pos * math.tanh(max(0.0, fwd_speed) / vel_scale)
+        # 2. body_speed (weight 8.0, contact & rolling-gated so diving cannot farm speed)
+        n_feet = float(self._foot_contact[0] > 0.0) + float(self._foot_contact[1] > 0.0)
+        rolling_speed = min(max(0.0, fwd_speed), max(0.0, wheel_speed_mps) + 0.15)
+        r_body = (
+            8.0
+            * push_pos
+            * (1.0 if n_feet >= 1.0 else 0.0)
+            * math.tanh(rolling_speed / vel_scale)
+        )
 
         # 3. braking (weight 3.0, squared xy speed so reversing cannot cheat)
         brake_str = max(0.0, -cmd_x)
@@ -963,9 +983,8 @@ class XgoDuckRaceNativeEnv:
         # 4. forward_lean (weight 2.0, target_pitch=0.30, std=0.12)
         r_lean = 2.0 * push_pos * math.exp(-((float(grav_b[0]) - 0.30) ** 2) / (0.12 * 0.12))
 
-        # 5. upright (weight 1.5, std=sqrt(0.05) default in mjlab upright)
-        # mjlab upright uses exp(-sum(grav_b[:2]^2) / std^2) with std=sqrt(0.05) -> 0.05
-        r_upright = 1.5 * math.exp(-float(grav_b[0] ** 2 + grav_b[1] ** 2) / 0.05)
+        # 5. upright (weight 1.5, std=sqrt(0.20) matching mjlab default)
+        r_upright = 1.5 * math.exp(-float(grav_b[0] ** 2 + grav_b[1] ** 2) / 0.20)
 
         # 6. pose (weight 2.0, leg joints only)
         speed_mag = math.hypot(cmd_x, cmd_z)
@@ -995,7 +1014,6 @@ class XgoDuckRaceNativeEnv:
         r_sym = 2.0 * sym * straight_gate
 
         # 9. grounded (weight 1.0, both blades down scaled by |cmd_x|)
-        n_feet = float(self._foot_contact[0] > 0.0) + float(self._foot_contact[1] > 0.0)
         r_grounded = 1.0 * (1.0 if n_feet >= 2.0 else 0.0) * abs(cmd_x)
 
         # 10. four_wheels_grounded (weight 0.3)
@@ -1028,13 +1046,13 @@ class XgoDuckRaceNativeEnv:
         self._head_err_ema += alpha_ema * (neck_err - self._head_err_ema)
         r_head_bias = -3.0 * float(np.mean(np.abs(self._head_err_ema)))
 
-        # 16. action_rate_l2 (weight -1.0)
+        # 16. action_rate_l2 (curriculum ramped)
         d_act = self._action - self._prev_action
-        r_act_rate = -1.0 * float(np.sum(d_act * d_act))
+        r_act_rate = cur["action_rate_w"] * float(np.sum(d_act * d_act))
 
-        # 17. neck_action_rate_l2 (weight -1.5)
+        # 17. neck_action_rate_l2 (curriculum ramped)
         d_neck = d_act[_NECK_INDICES]
-        r_neck_rate = -1.5 * float(np.sum(d_neck * d_neck))
+        r_neck_rate = cur["neck_action_rate_w"] * float(np.sum(d_neck * d_neck))
 
         # 18. joint_torques_l2 (weight -0.005)
         tau = self._last_torque
@@ -1055,6 +1073,9 @@ class XgoDuckRaceNativeEnv:
         hi = self.joint_limits[:, 1] + 0.3
         over = np.maximum(0.0, q_cmd - hi) + np.maximum(0.0, lo - q_cmd)
         r_over = -0.5 * float(np.sum(over))
+
+        # 23. alive bonus (+2.0/s while upright, killing the suicide optimum)
+        r_alive = 0.0 if fell_over else 2.0
 
         total_rate = (
             r_wheel
@@ -1079,9 +1100,12 @@ class XgoDuckRaceNativeEnv:
             + r_ang_mom
             + r_self_col
             + r_over
+            + r_alive
         )
         # Scale by step_dt matching mjlab's RewardManager.compute(dt).
         reward = total_rate * self.step_dt
+        if fell_over:
+            reward -= 5.0
         if not math.isfinite(reward):
             reward = 0.0
 
